@@ -13,6 +13,8 @@ default Winbond boot code. GigaDevice GD25Q64E and Zetta ZD25Q64D need a differe
 - **Compatible with the default boot code (datasheet-checked):** Puya P25Q64SH, Boya BY25Q64ES, Fudan FM25Q64.
 - **Needs non-default boot code:** GigaDevice GD25Q64E, Zetta ZD25Q64D (added 4 Nov 2026).
 - **Not checked:** Macronix, XTX, Zbit, XMC.
+- **Tested on V2 prototypes (6 Dec 2026):** Winbond W25Q64JVSSIM, Boya BY25Q64ESSIG and Puya P25Q64SH-SUH all pass
+  with the QMK/ChibiOS firmware (bootrom read modes, every reset path, erase/program); see "Prototype test results".
 
 For Leyden Jar V2 (8 MB, 3.3 V), the cheapest compatible part is the Puya P25Q64SH-SSH-IT at $0.76 in SOP-8, against
 $7.16 for the current Winbond in XSON 4x4. At 4 MB it is the Boya BY25Q32ESTIG at $0.42; the Pico 2's Winbond W25Q32RV
@@ -237,7 +239,8 @@ Before U1 is fitted:
 After U1 is fitted:
 
 1. Read the JEDEC ID with `9Fh` (pico-sdk `flash_do_cmd`) to confirm the board talks to the chip and which chip it
-   has. Expected: Winbond `EF 40 17`, Puya `85 60 17` (datasheet V1.5, ID table), Boya `68 40 17` (Rev 2.9, p. 20, Table 8).
+   has. Expected: Winbond `EF 70 17` for the W25Q64JV-IM/-JM (`EF 40 17` is the -IQ/-JQ; corrected 6 Dec 2026 after
+   the prototype read `EF 70 17`), Puya `85 60 17` (datasheet V1.5, ID table), Boya `68 40 17` (Rev 2.9, p. 20, Table 8).
 2. Read status register 2 with `35h` after boot and check that QE (bit 1) is set: the boot code enabled quad mode,
    not just plain serial mode. The default boot code expects SR2 to read exactly `02h`; any other value makes it
    rewrite the status registers on every boot.
@@ -253,6 +256,80 @@ After U1 is fitted:
 5. Added 13 Nov 2026, for firmware without boot stage 2 (QMK/ChibiOS): read `QMI->M0_TIMING`, `M0_RCMD` and
    `M0_RFMT` at runtime. Expected: `CLKDIV` (bits 7:0 of `M0_TIMING`) = 3, and the read command (bits 7:0 of
    `M0_RCMD`) `BBh` while QE = 0, `EBh` once QE = 1. See "Read clock limits and the bootrom's own read mode" above.
+
+## Prototype test results
+
+Added 6 Dec 2026. One V2 prototype per part, U1 hand-soldered, each board on its own (USB only, no keyboard), at room
+temperature. All three parts pass every test below.
+
+**Test firmware.** Instead of the pico-sdk program planned above, the tests ran on the platform the V2 keyboard
+firmware actually uses: the ChibiOS-based QMK of the Vial fork (branch `leyden_jar_v2`, target
+`leyden_jar/v2_flashtest`). It has no boot stage 2, so XIP runs in the read mode the bootrom picked, and EEPROM data
+goes through QMK's wear-leveling driver and the ChibiOS flash driver, as in the keyboard. Results go to the QMK console.
+At each boot the firmware:
+
+- records the reset reason (POWMAN `CHIP_RESET`, `WATCHDOG_REASON`) and the QMI `M0` read registers the bootrom left;
+- sends `9Fh`, `05h`, `35h`, `15h`, `4Bh` and `5Ah` (SFDP) from RAM through QMI direct mode, with XIP off;
+- counts boots in the wear-leveling EEPROM and reads the count back;
+- checks that the 4 KB sector at 4 MB still holds the pattern the previous boot wrote, then erases it, checks it is
+  blank, programs a new pseudo-random pattern and reads it back through both the cached and the uncached XIP windows;
+- on command, resets the chip in different ways and sets or clears QE (SR2 bit 1, non-volatile).
+
+The pico-sdk path (`boot2_w25q080`, continuous read, scenario 2 above) was **not** tested: it only matters for
+firmware built with the pico-sdk, not for the QMK keyboard firmware.
+
+| | Winbond W25Q64JVSSIM | Boya BY25Q64ESSIG | Puya P25Q64SH-SUH |
+| --- | --- | --- | --- |
+| JEDEC ID (`9Fh`) | `EF 70 17` | `68 40 17` | `85 60 17` |
+| SR1 / SR2 / SR3 as delivered | `00` / `00` / `60` | `00` / `00` / `40` | `00` / `00` / `20` |
+| SFDP | rev 1.5, 16-dword basic table | rev 1.0, 9-dword basic table | rev 1.0, 9-dword basic table |
+| Unique ID (`4Bh`) | 8 bytes, then repeats | 16 bytes | 16 bytes |
+| Bootrom read mode, QE = 0 | `BBh` dual I/O, `CLKDIV` 3 | same | same |
+| Bootrom read mode, QE = 1 | `EBh` quad I/O, `CLKDIV` 3 | same | same |
+| QE set and clear | `31h` (SR2 alone), first try | same | same |
+| 4 KB erase / program | 52-57 ms / 14-16 ms | 28-30 ms / 14-17 ms | 17-18 ms / 32-34 ms |
+| Pattern kept across every reset | yes, 0 bytes differ | yes | yes |
+| EEPROM boot counter | correct, 23 boots | correct, 12 boots | correct, 12 boots |
+
+**Read mode.** The QMI registers are the same on all three parts and match "Read clock limits and the bootrom's own
+read mode" above. With QE = 0: `M0_TIMING` `60007203`, `M0_RFMT` `00009154`, `M0_RCMD` `000000BB` (`BBh`, address,
+mode byte and data 2 bits per clock, mode byte `00h`, no dummy cycles). After QE was set and the chip reset:
+`M0_RFMT` `000492A8`, `M0_RCMD` `000000EB` (`EBh`, quad address, mode byte and data, 4 dummy clocks). In both modes
+`CLKDIV` is 3, 50 MHz at the 150 MHz system clock. The sector test passed in quad mode too.
+
+**Reset paths.** Each one followed by a full report (reset reason, counter + 1, pattern kept, sector test passed):
+
+| Reset | Winbond | Boya | Puya |
+| --- | --- | --- | --- |
+| Power-up (USB plugged in) | yes | yes | yes |
+| RUN pads shorted while powered | yes | yes | yes |
+| Watchdog, triggered directly (`PSM WDSEL` + `WATCHDOG CTRL TRIGGER`) | yes | yes | yes |
+| Bootrom reboot API, normal boot (`rpRomReboot`) | yes | yes | yes |
+| `NVIC_SystemReset()` (QMK's soft reset) | yes | yes | yes |
+| Jump to BOOTSEL from firmware (QMK `bootloader_jump`, `QK_BOOT`) | yes | yes | yes |
+| BOOT pads shorted while plugging in | yes | yes | yes |
+| Bootrom reboot into the application after a UF2 copy | yes | yes | yes |
+
+**Erase and program times** include driver overhead (XIP off and on for every page, 1 ms timer resolution), so they
+compare the parts but aren't datasheet figures. The Puya erases fastest and programs slowest. Neither matters on a
+keyboard: reads are what the firmware does all the time, and all three read at the same bootrom-set 50 MHz. Writes only
+happen when Vial saves a setting (a few bytes) or a UF2 is flashed (about 1 s for a 70 KB image on any of the three).
+The Boya's first erase, of a sector that was still blank from the factory, took 1 ms: it seems to skip erasing a blank
+sector.
+
+**Notes for firmware:**
+
+- QE is non-volatile and `31h` writes it on all three parts, so QMK firmware could set it once to move the bootrom from
+  `BBh` dual to `EBh` quad. The `01h` + 2 bytes fallback was never needed.
+- Clearing QE while XIP runs `EBh` stops XIP at once: the next code fetch fails and the CPU crashes. Firmware that
+  changes QE in that state must reset the chip from code running in RAM (the test firmware does this now). Setting
+  QE while XIP runs `BBh` is harmless, since dual I/O works with either QE value.
+- QMK Toolbox doesn't reconnect to the HID console after a fast warm reset (the board is off USB for under a second),
+  so a board that rebooted fine can look hung. `qmk console` reconnects by itself.
+
+**Conclusion:** with the V2 QMK firmware, the Winbond, Boya and Puya 208 mil parts all work as U1 and behave the
+same apart from erase/program timing. The choice between them is price and stock (see "U1 options on the V2 footprint
+(208 mil)" above). Not covered: the pico-sdk boot2 path, temperature, and more than one sample per part.
 
 ## 4 MB parts you can buy
 
